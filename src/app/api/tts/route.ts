@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
 interface TtsRequestBody {
   text?: unknown;
   voice?: unknown;
@@ -11,6 +15,43 @@ interface TtsRequestBody {
 const DEFAULT_NEURAL_VOICE = "en-GB-SoniaNeural";
 const VALID_VOICE_PATTERN = /^[a-z]{2,3}-[A-Z]{2,3}-[A-Za-z0-9]+Neural$/;
 const MAX_TEXT_CHARS = 6000;
+const MAX_SYNTHESIS_ATTEMPTS = 2;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function synthesizeSpeechBuffer(
+  escapedText: string,
+  voice: string,
+  rate: string,
+  pitch: string
+): Promise<Buffer> {
+  const tts = new MsEdgeTTS({
+    connectionTimeoutMs: 10_000,
+    synthesisTimeoutMs: 25_000,
+  });
+
+  try {
+    await tts.setMetadata(
+      voice,
+      OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3
+    );
+    const { audioStream } = tts.toStream(escapedText, {
+      rate,
+      pitch,
+    });
+
+    const chunks: Buffer[] = [];
+    for await (const chunk of audioStream) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+
+    return Buffer.concat(chunks);
+  } finally {
+    tts.close();
+  }
+}
 
 function escapeSsmlText(input: string): string {
   // Strip XML-disallowed control characters, then escape SSML reserved chars.
@@ -76,50 +117,44 @@ export async function POST(request: Request) {
   const pitch = formatProsodyPitch(body.pitch);
   const escapedText = escapeSsmlText(clippedText);
 
-  const tts = new MsEdgeTTS({
-    connectionTimeoutMs: 12_000,
-    synthesisTimeoutMs: 30_000,
-  });
-
-  try {
-    await tts.setMetadata(
-      voice,
-      OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3
-    );
-    const { audioStream } = tts.toStream(escapedText, {
-      rate,
-      pitch,
-    });
-
-    const chunks: Buffer[] = [];
-    for await (const chunk of audioStream) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    }
-
-    const audioBuffer = Buffer.concat(chunks);
-    if (audioBuffer.byteLength === 0) {
-      return NextResponse.json(
-        { error: "TTS_EMPTY", message: "Neural TTS returned empty audio." },
-        { status: 502 }
+  let lastError: unknown = null;
+  for (let attempt = 1; attempt <= MAX_SYNTHESIS_ATTEMPTS; attempt += 1) {
+    try {
+      const audioBuffer = await synthesizeSpeechBuffer(
+        escapedText,
+        voice,
+        rate,
+        pitch
       );
+
+      if (audioBuffer.byteLength > 0) {
+        return new Response(new Uint8Array(audioBuffer), {
+          status: 200,
+          headers: {
+            "Content-Type": "audio/mpeg",
+            "Content-Length": String(audioBuffer.byteLength),
+            "Cache-Control": "private, max-age=300",
+          },
+        });
+      }
+
+      lastError = new Error("Neural TTS returned empty audio.");
+    } catch (error) {
+      lastError = error;
     }
 
-    return new Response(new Uint8Array(audioBuffer), {
-      status: 200,
-      headers: {
-        "Content-Type": "audio/mpeg",
-        "Content-Length": String(audioBuffer.byteLength),
-        "Cache-Control": "private, max-age=300",
-      },
-    });
-  } catch (error) {
-    const message =
-      error instanceof Error ? error.message : "Failed to synthesize speech.";
-    return NextResponse.json(
-      { error: "TTS_FAILED", message },
-      { status: 502 }
-    );
-  } finally {
-    tts.close();
+    if (attempt < MAX_SYNTHESIS_ATTEMPTS) {
+      await sleep(250 * attempt);
+    }
   }
+
+  const message =
+    lastError instanceof Error
+      ? lastError.message
+      : "Failed to synthesize speech.";
+  const isEmpty = message.includes("empty audio");
+  return NextResponse.json(
+    { error: isEmpty ? "TTS_EMPTY" : "TTS_FAILED", message },
+    { status: 502 }
+  );
 }

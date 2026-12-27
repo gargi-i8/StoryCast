@@ -1,5 +1,8 @@
 import { NextResponse } from "next/server";
-import { extractStoryFromPdfBuffer } from "@/lib/pdfExtractor";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 const MAX_PDF_BYTES = 50 * 1024 * 1024; // 50 MB
 
@@ -66,6 +69,7 @@ export async function POST(request: Request) {
 
   try {
     const buffer = await file.arrayBuffer();
+    const { extractStoryFromPdfBuffer } = await import("@/lib/pdfExtractor");
     const extracted = await extractStoryFromPdfBuffer(buffer, {
       fallbackFilename: filename,
       siteName: "Local PDF",

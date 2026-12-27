@@ -15,6 +15,7 @@ import {
   WrapText,
   X,
 } from "lucide-react";
+import { extractStoryFromUrl } from "@/lib/extractClient";
 import {
   reflowStoryText,
   splitManualTextIntoParagraphs,
@@ -147,41 +148,18 @@ export function AddStoryView({
     const normalizedUrl = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
     setUrlInput(normalizedUrl);
     setIsLoading(true);
-
     try {
-      const res = await fetch("/api/extract", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: normalizedUrl }),
-      });
-
-      const data = (await res.json()) as
-        | ExtractSuccessResponse
-        | ExtractErrorResponse;
-
-      if (!res.ok || "error" in data) {
-        const errPayload = data as ExtractErrorResponse;
-        if (errPayload.error === "BLOCKED_OR_UNREADABLE") {
-          setExtractError(errPayload.message);
-          if (!/\.pdf(?:$|\?)/i.test(normalizedUrl)) {
-            setManualSourceUrl(normalizedUrl);
-            setMode("manual");
-          }
-        } else {
-          setExtractError(
-            errPayload.message || "Could not load story from this URL."
-          );
+      const result = await extractStoryFromUrl(normalizedUrl);
+      if (!result.ok) {
+        setExtractError(result.message);
+        if (result.blocked && !/\.pdf(?:$|\?)/i.test(normalizedUrl)) {
+          setManualSourceUrl(normalizedUrl);
+          setMode("manual");
         }
         return;
       }
 
-      await onLoadExtractedStory(data);
-    } catch {
-      setExtractError(
-        "Network error while extracting the story. If the site blocks extraction, paste the chapter text manually."
-      );
-      setManualSourceUrl(normalizedUrl);
-      setMode("manual");
+      await onLoadExtractedStory(result.data);
     } finally {
       setIsLoading(false);
     }
@@ -222,14 +200,24 @@ export function AddStoryView({
         body: formData,
       });
 
-      const data = (await res.json()) as
-        | ExtractSuccessResponse
-        | ExtractErrorResponse;
+      const rawText = await res.text();
+      let data: ExtractSuccessResponse | ExtractErrorResponse | null = null;
+      try {
+        data = rawText
+          ? (JSON.parse(rawText) as ExtractSuccessResponse | ExtractErrorResponse)
+          : null;
+      } catch {
+        data = null;
+      }
 
-      if (!res.ok || "error" in data) {
-        const errPayload = data as ExtractErrorResponse;
+      if (!res.ok || !data || "error" in data) {
+        const errPayload =
+          data && "error" in data ? (data as ExtractErrorResponse) : null;
         setPdfError(
-          errPayload.message || "Could not extract text from this PDF."
+          errPayload?.message ||
+            (res.status === 413
+              ? "This PDF file exceeds the upload size limit."
+              : "Could not extract text from this PDF.")
         );
         return;
       }

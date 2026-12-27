@@ -653,12 +653,16 @@ const FEMALE_NAMES = new Set([
   "karen",
   "moira",
   "veena",
+  "lekha",
+  "vaani",
   "heera",
   "neerja",
   "priya",
   "kavya",
   "tessa",
   "serena",
+  "kate",
+  "stephanie",
   "aria",
   "jenny",
   "michelle",
@@ -682,7 +686,9 @@ const FEMALE_NAMES = new Set([
   "joanna",
   "salli",
   "kendra",
+  "kimberly",
   "ivy",
+  "nicole",
   "amy",
   "leah",
   "molly",
@@ -690,6 +696,30 @@ const FEMALE_NAMES = new Set([
   "rosa",
   "ezinne",
   "yan",
+  "kathy",
+  "shelley",
+  "sandy",
+  "flo",
+  "grandma",
+  "zoe",
+  "joelle",
+  "alice",
+  "amelie",
+  "ellen",
+  "sara",
+  "sarah",
+  "laura",
+  "paulina",
+  "monica",
+  "helen",
+  "rachel",
+  "claire",
+  "hannah",
+  "chloe",
+  "grace",
+  "olivia",
+  "sophie",
+  "julie",
 ]);
 
 const MALE_NAMES = new Set([
@@ -731,6 +761,13 @@ const MALE_NAMES = new Set([
   "abeo",
   "sam",
   "roger",
+  "albert",
+  "ralph",
+  "junior",
+  "eddy",
+  "reed",
+  "rocko",
+  "grandpa",
 ]);
 
 function regionCodeToFlag(region: string): string {
@@ -847,6 +884,7 @@ export function pickMatchingBrowserVoice(
   neuralVoice: NeuralVoiceOption
 ): ClassifiedVoice | null {
   if (browserVoices.length === 0) return null;
+
   const exactRegionAndGender = browserVoices.find(
     (v) =>
       v.countryCode === neuralVoice.countryCode &&
@@ -854,15 +892,27 @@ export function pickMatchingBrowserVoice(
   );
   if (exactRegionAndGender) return exactRegionAndGender;
 
-  const exactRegion = browserVoices.find(
-    (v) => v.countryCode === neuralVoice.countryCode
-  );
-  if (exactRegion) return exactRegion;
-
+  // Prefer matching gender in English over switching gender for regional accent
+  // (e.g. avoid falling back from female Sonia en-GB to male Daniel en-GB).
   const exactGenderEn = browserVoices.find(
     (v) => v.isEnglish && v.gender === neuralVoice.gender
   );
   if (exactGenderEn) return exactGenderEn;
+
+  const exactRegionNeutral = browserVoices.find(
+    (v) => v.countryCode === neuralVoice.countryCode && v.gender === "neutral"
+  );
+  if (exactRegionNeutral) return exactRegionNeutral;
+
+  const neutralEn = browserVoices.find(
+    (v) => v.isEnglish && v.gender === "neutral"
+  );
+  if (neutralEn) return neutralEn;
+
+  const exactRegion = browserVoices.find(
+    (v) => v.countryCode === neuralVoice.countryCode
+  );
+  if (exactRegion) return exactRegion;
 
   return browserVoices.find((v) => v.isEnglish) ?? browserVoices[0];
 }

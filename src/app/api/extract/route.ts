@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server";
-import { JSDOM } from "jsdom";
-import { Readability } from "@mozilla/readability";
-import { extractStoryFromPdfBuffer } from "@/lib/pdfExtractor";
 import { reflowParagraphList } from "@/lib/textChunker";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 interface ExtractRequestBody {
   url?: unknown;
@@ -22,8 +23,8 @@ interface ExtractedStoryPayload {
   url: string | null;
 }
 
-const TIER1_TIMEOUT_MS = 30_000;
-const TIER2_TIMEOUT_MS = 18_000;
+const TIER1_TIMEOUT_MS = 14_000;
+const TIER2_TIMEOUT_MS = 16_000;
 const MIN_STORY_CHARS = 200;
 
 const BLOCK_TAGS = new Set([
@@ -61,11 +62,16 @@ const STORY_CONTAINER_SELECTORS = [
   "#chapters .userstuff",
   ".userstuff.module",
   ".panel-reading",
+  ".chapter-inner.chapter-content",
   ".chapter-content",
   "#chapter-container",
   ".reading-content",
   "#chapter-content",
+  "#storytext",
+  ".chp_raw",
   ".entry-content",
+  ".post-content",
+  '[itemprop="articleBody"]',
 ];
 
 const ANTI_BOT_PATTERNS = [
@@ -282,17 +288,21 @@ function findChapterLinks(document: Document, currentUrl: string): ChapterLinks 
 }
 
 function shouldSkipElement(el: Element): boolean {
-  if (SKIP_TAGS.has(el.tagName)) return true;
+  const tagName = (el.tagName ?? "").toUpperCase();
+  if (SKIP_TAGS.has(tagName)) return true;
   if (el.getAttribute("aria-hidden") === "true") return true;
   const className =
-    typeof el.className === "string" ? el.className : "";
+    typeof el.className === "string"
+      ? el.className
+      : (el.getAttribute("class") ?? "");
   if (className && SKIP_CLASS_PATTERN.test(className)) return true;
   return false;
 }
 
 function hasChildBlockElement(element: Element): boolean {
   for (const child of element.children) {
-    if (BLOCK_TAGS.has(child.tagName) || hasChildBlockElement(child)) {
+    const tagName = (child.tagName ?? "").toUpperCase();
+    if (BLOCK_TAGS.has(tagName) || hasChildBlockElement(child)) {
       return true;
     }
   }
@@ -306,7 +316,7 @@ function serializeInlineText(node: Node): string {
   if (node.nodeType !== 1) return "";
   const el = node as Element;
   if (shouldSkipElement(el)) return "";
-  if (el.tagName === "BR") return "\n";
+  if ((el.tagName ?? "").toUpperCase() === "BR") return "\n";
 
   let out = "";
   for (const child of el.childNodes) {
@@ -341,7 +351,8 @@ function extractParagraphsFromRoot(root: ParentNode): string[] {
     const el = node as Element;
     if (shouldSkipElement(el)) return;
 
-    if (BLOCK_TAGS.has(el.tagName)) {
+    const tagName = (el.tagName ?? "").toUpperCase();
+    if (BLOCK_TAGS.has(tagName)) {
       if (hasChildBlockElement(el)) {
         for (const child of el.childNodes) {
           walk(child);
@@ -364,9 +375,36 @@ function extractParagraphsFromRoot(root: ParentNode): string[] {
   return paragraphs;
 }
 
-function extractParagraphsFromHtml(htmlContent: string): string[] {
-  const fragment = JSDOM.fragment(htmlContent);
-  return extractParagraphsFromRoot(fragment);
+async function parseHtmlDocument(
+  html: string,
+  resolvedUrl: string
+): Promise<Document> {
+  const { parseHTML } = await import("linkedom");
+  const normalizedHtml = /<html[\s>]/i.test(html)
+    ? html
+    : `<!DOCTYPE html><html><head></head><body>${html}</body></html>`;
+  const { document } = parseHTML(normalizedHtml);
+  try {
+    Object.defineProperty(document, "baseURI", {
+      value: resolvedUrl,
+      configurable: true,
+    });
+    Object.defineProperty(document, "documentURI", {
+      value: resolvedUrl,
+      configurable: true,
+    });
+  } catch {
+    // Ignore if read-only in a future DOM version
+  }
+  return document;
+}
+
+async function extractParagraphsFromHtml(htmlContent: string): Promise<string[]> {
+  const { parseHTML } = await import("linkedom");
+  const { document } = parseHTML(
+    `<!DOCTYPE html><html><body>${htmlContent}</body></html>`
+  );
+  return extractParagraphsFromRoot(document.body ?? document);
 }
 
 function extractFromStorySelectors(doc: Document): string[] {
@@ -537,12 +575,29 @@ type Tier1Result =
   | { kind: "scanned_pdf"; message: string }
   | { kind: "fallback"; shouldFallbackToTier2: boolean };
 
+function buildDirectFetchUrl(targetUrl: URL): URL {
+  const host = targetUrl.hostname.toLowerCase();
+  if (
+    (host === "archiveofourown.org" || host.endsWith(".archiveofourown.org")) &&
+    !targetUrl.searchParams.has("view_adult")
+  ) {
+    const copy = new URL(targetUrl.toString());
+    copy.searchParams.set("view_adult", "true");
+    return copy;
+  }
+  return targetUrl;
+}
+
 async function tryTier1DirectExtract(targetUrl: URL): Promise<Tier1Result> {
+  const fetchUrl = buildDirectFetchUrl(targetUrl);
+  const timeoutMs = /\.pdf$/i.test(fetchUrl.pathname)
+    ? 30_000
+    : TIER1_TIMEOUT_MS;
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), TIER1_TIMEOUT_MS);
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const response = await fetch(targetUrl.toString(), {
+    const response = await fetch(fetchUrl.toString(), {
       method: "GET",
       redirect: "follow",
       signal: controller.signal,
@@ -550,14 +605,9 @@ async function tryTier1DirectExtract(targetUrl: URL): Promise<Tier1Result> {
         "User-Agent":
           "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
         Accept:
-          "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf;q=0.9,image/avif,image/webp,*/*;q=0.8",
+          "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
         "Cache-Control": "no-cache",
-        Referer: `${targetUrl.origin}/`,
-        "Sec-Fetch-Dest": "document",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Site": "none",
-        "Sec-Fetch-User": "?1",
         "Upgrade-Insecure-Requests": "1",
       },
     });
@@ -583,6 +633,7 @@ async function tryTier1DirectExtract(targetUrl: URL): Promise<Tier1Result> {
 
     if (isPdfResponse) {
       const buffer = await response.arrayBuffer();
+      const { extractStoryFromPdfBuffer } = await import("@/lib/pdfExtractor");
       const pdfStory = await extractStoryFromPdfBuffer(buffer, {
         url: resolvedUrl,
       });
@@ -637,8 +688,7 @@ async function tryTier1DirectExtract(targetUrl: URL): Promise<Tier1Result> {
       };
     }
 
-    const dom = new JSDOM(html, { url: resolvedUrl });
-    const doc = dom.window.document;
+    const doc = await parseHtmlDocument(html, resolvedUrl);
 
     const fallbackTitle =
       doc.querySelector('meta[property="og:title"]')?.getAttribute("content")?.trim() ||
@@ -657,17 +707,27 @@ async function tryTier1DirectExtract(targetUrl: URL): Promise<Tier1Result> {
     // 1. Check story-site selectors first (Wattpad, AO3, web fiction themes)
     let paragraphs = extractFromStorySelectors(doc);
 
+    // Capture <article> fallback before Readability mutates the DOM tree
+    let articleFallbackParas: string[] = [];
+    if (countChars(paragraphs) < MIN_STORY_CHARS) {
+      const articleEl = doc.querySelector("article");
+      if (articleEl) {
+        articleFallbackParas = extractParagraphsFromRoot(articleEl);
+      }
+    }
+
     // 2. Fallback to @mozilla/readability
     let readabilityTitle = "";
     let readabilitySiteName = "";
     if (countChars(paragraphs) < MIN_STORY_CHARS) {
+      const { Readability } = await import("@mozilla/readability");
       const reader = new Readability(doc);
       const article = reader.parse();
       readabilityTitle = article?.title?.trim() ?? "";
       readabilitySiteName = article?.siteName?.trim() ?? "";
 
       if (article?.content) {
-        const readableParas = extractParagraphsFromHtml(article.content);
+        const readableParas = await extractParagraphsFromHtml(article.content);
         if (countChars(readableParas) > countChars(paragraphs)) {
           paragraphs = readableParas;
         }
@@ -681,14 +741,11 @@ async function tryTier1DirectExtract(targetUrl: URL): Promise<Tier1Result> {
     }
 
     // 3. Final direct DOM check on <article> if Readability still came up short
-    if (countChars(paragraphs) < MIN_STORY_CHARS) {
-      const articleEl = doc.querySelector("article");
-      if (articleEl) {
-        const articleParas = extractParagraphsFromRoot(articleEl);
-        if (countChars(articleParas) > countChars(paragraphs)) {
-          paragraphs = articleParas;
-        }
-      }
+    if (
+      countChars(paragraphs) < MIN_STORY_CHARS &&
+      countChars(articleFallbackParas) > countChars(paragraphs)
+    ) {
+      paragraphs = articleFallbackParas;
     }
 
     const title = (readabilityTitle || fallbackTitle || targetUrl.hostname).trim();
@@ -800,36 +857,48 @@ export async function POST(request: Request) {
     );
   }
 
-  // Tier 1: Direct Fetch (PDF links, Story-site selectors, Readability)
-  const tier1 = await tryTier1DirectExtract(parsedUrl);
-  if (tier1.kind === "success") {
-    return NextResponse.json(tier1.payload);
-  }
-  if (tier1.kind === "scanned_pdf") {
+  try {
+    // Tier 1: Direct Fetch (PDF links, Story-site selectors, Readability)
+    const tier1 = await tryTier1DirectExtract(parsedUrl);
+    if (tier1.kind === "success") {
+      return NextResponse.json(tier1.payload);
+    }
+    if (tier1.kind === "scanned_pdf") {
+      return NextResponse.json(
+        {
+          error: "BLOCKED_OR_UNREADABLE",
+          message: tier1.message,
+        },
+        { status: 422 }
+      );
+    }
+
+    // Tier 2: Jina Reader fallback for JS-rendered / anti-bot sites
+    if (tier1.shouldFallbackToTier2) {
+      const tier2Payload = await tryTier2JinaReader(parsedUrl);
+      if (tier2Payload) {
+        return NextResponse.json(tier2Payload);
+      }
+    }
+
+    // Tier 3: Graceful manual paste guidance
     return NextResponse.json(
       {
         error: "BLOCKED_OR_UNREADABLE",
-        message: tier1.message,
+        message:
+          "StoryCast could not extract readable story text from this page automatically. Copy the chapter text and paste it into \"Paste Text Manually\" below.",
       },
       { status: 422 }
     );
+  } catch (error) {
+    console.error("[/api/extract] Unexpected extraction failure:", error);
+    return NextResponse.json(
+      {
+        error: "EXTRACTION_FAILED",
+        message:
+          "Automatic extraction failed unexpectedly. You can paste the chapter text manually below.",
+      },
+      { status: 500 }
+    );
   }
-
-  // Tier 2: Jina Reader fallback for JS-rendered / anti-bot sites
-  if (tier1.shouldFallbackToTier2) {
-    const tier2Payload = await tryTier2JinaReader(parsedUrl);
-    if (tier2Payload) {
-      return NextResponse.json(tier2Payload);
-    }
-  }
-
-  // Tier 3: Graceful manual paste guidance
-  return NextResponse.json(
-    {
-      error: "BLOCKED_OR_UNREADABLE",
-      message:
-        "StoryCast could not extract readable story text from this page automatically. Copy the chapter text and paste it into \"Paste Text Manually\" below.",
-    },
-    { status: 422 }
-  );
 }

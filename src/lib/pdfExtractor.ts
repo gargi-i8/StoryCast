@@ -1,4 +1,3 @@
-import { extractText, getDocumentProxy, getMeta } from "unpdf";
 import {
   reflowParagraphList,
   splitManualTextIntoParagraphs,
@@ -268,6 +267,7 @@ export async function extractStoryFromPdfBuffer(
   const data = new Uint8Array(buffer);
   if (data.byteLength === 0) return null;
 
+  const { getDocumentProxy, extractText, getMeta } = await import("unpdf");
   const pdf = await getDocumentProxy(data);
   try {
     const [metaResult, textResult] = await Promise.all([

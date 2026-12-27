@@ -19,9 +19,9 @@ import {
   saveReaderSettings,
   saveStory,
 } from "@/lib/storage";
+import { extractStoryFromUrl } from "@/lib/extractClient";
 import { reflowParagraphList } from "@/lib/textChunker";
 import type {
-  ExtractErrorResponse,
   ExtractSuccessResponse,
   ReaderSettings,
   StoryCastBackupPayload,
@@ -280,28 +280,13 @@ export function StoryCastApp() {
       setChapterLoading(true);
       setChapterError(null);
       try {
-        const res = await fetch("/api/extract", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url }),
-        });
-        const data = (await res.json()) as
-          | ExtractSuccessResponse
-          | ExtractErrorResponse;
-
-        if (!res.ok || "error" in data) {
-          const err = data as ExtractErrorResponse;
-          setChapterError(
-            err.message || "Could not extract the requested chapter."
-          );
+        const result = await extractStoryFromUrl(url);
+        if (!result.ok) {
+          setChapterError(result.message);
           return;
         }
 
-        await handleLoadExtractedStory(data, autoPlay);
-      } catch {
-        setChapterError(
-          "Network error while loading chapter. Try opening the source link directly."
-        );
+        await handleLoadExtractedStory(result.data, autoPlay);
       } finally {
         setChapterLoading(false);
       }

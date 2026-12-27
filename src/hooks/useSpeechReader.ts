@@ -14,6 +14,11 @@ import type { SleepTimerMode } from "@/types/story";
 
 const PREVIEW_SAMPLE_TEXT =
   "Hello! Here is how I will read your stories aloud.";
+const TTS_FETCH_TIMEOUT_MS = 22_000;
+const PREVIEW_FETCH_TIMEOUT_MS = 15_000;
+const MAX_TTS_FETCH_ATTEMPTS = 3;
+const FALLBACK_CHUNK_MAX_CHARS = 240;
+const SPEAKABLE_TEXT_PATTERN = /[\p{L}\p{N}]/u;
 
 export type PlaybackEngineMode = "neural" | "browser";
 
@@ -90,12 +95,17 @@ function getSleepDurationSeconds(mode: SleepTimerMode): number | null {
 }
 
 function makeCacheKey(
+  cacheEpoch: number,
   paragraphIdx: number,
   voiceId: string,
   rate: number,
   pitch: number
 ): string {
-  return `${voiceId}|${rate.toFixed(2)}|${pitch.toFixed(2)}|${paragraphIdx}`;
+  return `${cacheEpoch}|${voiceId}|${rate.toFixed(2)}|${pitch.toFixed(2)}|${paragraphIdx}`;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export function useSpeechReader(
@@ -149,15 +159,18 @@ export function useSpeechReader(
   const previewTokenRef = useRef(0);
 
   // Blob URL cache & in-flight deduplication for zero-gap pre-fetching
+  const cacheEpochRef = useRef(0);
+  const syncedParagraphsRef = useRef<string[]>(paragraphs);
   const audioCacheRef = useRef<Map<string, string>>(new Map());
   const inFlightRef = useRef<Map<string, Promise<string | null>>>(new Map());
 
   const sessionTokenRef = useRef(0);
+  const dividerTimeoutRef = useRef<number | null>(null);
   const currentUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
   const sleepEndAtRef = useRef<number | null>(null);
   const playParagraphRef = useRef<
-    ((targetP: number) => Promise<void>) | null
+    ((targetP: number, bypassCache?: boolean) => Promise<void>) | null
   >(null);
 
   const stateRef = useRef({
@@ -221,6 +234,7 @@ export function useSpeechReader(
   }, []);
 
   const clearAudioCache = useCallback(() => {
+    cacheEpochRef.current += 1;
     for (const url of audioCacheRef.current.values()) {
       URL.revokeObjectURL(url);
     }
@@ -229,7 +243,13 @@ export function useSpeechReader(
   }, []);
 
   const pruneOldCacheEntries = useCallback((currentP: number) => {
+    const activeEpochPrefix = `${cacheEpochRef.current}|`;
     for (const [key, url] of audioCacheRef.current.entries()) {
+      if (!key.startsWith(activeEpochPrefix)) {
+        URL.revokeObjectURL(url);
+        audioCacheRef.current.delete(key);
+        continue;
+      }
       const parts = key.split("|");
       const idx = Number(parts[parts.length - 1]);
       if (Number.isFinite(idx) && idx < currentP - 2) {
@@ -270,6 +290,10 @@ export function useSpeechReader(
 
   const stopAllPlaybackPrimitives = useCallback(() => {
     sessionTokenRef.current += 1;
+    if (dividerTimeoutRef.current !== null) {
+      window.clearTimeout(dividerTimeoutRef.current);
+      dividerTimeoutRef.current = null;
+    }
     currentUtteranceRef.current = null;
     setIsBuffering(false);
 
@@ -339,48 +363,100 @@ export function useSpeechReader(
       text: string,
       voiceId: string,
       speechRate: number,
-      speechPitch: number
+      speechPitch: number,
+      options?: { bypassCache?: boolean }
     ): Promise<string | null> => {
-      const key = makeCacheKey(paragraphIdx, voiceId, speechRate, speechPitch);
-      const cached = audioCacheRef.current.get(key);
-      if (cached) {
-        return Promise.resolve(cached);
+      const epoch = cacheEpochRef.current;
+      const key = makeCacheKey(
+        epoch,
+        paragraphIdx,
+        voiceId,
+        speechRate,
+        speechPitch
+      );
+
+      if (options?.bypassCache) {
+        const staleUrl = audioCacheRef.current.get(key);
+        if (staleUrl) {
+          URL.revokeObjectURL(staleUrl);
+          audioCacheRef.current.delete(key);
+        }
+        inFlightRef.current.delete(key);
+      } else {
+        const cached = audioCacheRef.current.get(key);
+        if (cached) {
+          return Promise.resolve(cached);
+        }
+
+        const existingFlight = inFlightRef.current.get(key);
+        if (existingFlight) {
+          return existingFlight;
+        }
       }
 
-      const existingFlight = inFlightRef.current.get(key);
-      if (existingFlight) {
-        return existingFlight;
-      }
-
-      const promise = (async () => {
+      let promise: Promise<string | null> | null = null;
+      promise = (async () => {
         try {
-          const response = await fetch("/api/tts", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              text,
-              voice: voiceId,
-              rate: speechRate,
-              pitch: speechPitch,
-            }),
-          });
+          for (let attempt = 1; attempt <= MAX_TTS_FETCH_ATTEMPTS; attempt += 1) {
+            if (epoch !== cacheEpochRef.current) {
+              return null;
+            }
+            if (typeof navigator !== "undefined" && navigator.onLine === false) {
+              return null;
+            }
 
-          if (!response.ok) {
-            return null;
+            const controller = new AbortController();
+            const timeoutId = window.setTimeout(
+              () => controller.abort(),
+              TTS_FETCH_TIMEOUT_MS
+            );
+
+            try {
+              const response = await fetch("/api/tts", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                signal: controller.signal,
+                body: JSON.stringify({
+                  text,
+                  voice: voiceId,
+                  rate: speechRate,
+                  pitch: speechPitch,
+                }),
+              });
+
+              if (response.ok) {
+                const blob = await response.blob();
+                if (blob.size > 0) {
+                  if (epoch !== cacheEpochRef.current) {
+                    return null;
+                  }
+                  const blobUrl = URL.createObjectURL(blob);
+                  audioCacheRef.current.set(key, blobUrl);
+                  return blobUrl;
+                }
+              } else if (
+                response.status < 500 &&
+                response.status !== 429 &&
+                response.status !== 408
+              ) {
+                return null;
+              }
+            } catch {
+              // Retry transient timeouts and wake-up network errors
+            } finally {
+              window.clearTimeout(timeoutId);
+            }
+
+            if (attempt < MAX_TTS_FETCH_ATTEMPTS) {
+              await sleep(450 * attempt);
+            }
           }
 
-          const blob = await response.blob();
-          if (blob.size === 0) {
-            return null;
-          }
-
-          const blobUrl = URL.createObjectURL(blob);
-          audioCacheRef.current.set(key, blobUrl);
-          return blobUrl;
-        } catch {
           return null;
         } finally {
-          inFlightRef.current.delete(key);
+          if (promise && inFlightRef.current.get(key) === promise) {
+            inFlightRef.current.delete(key);
+          }
         }
       })();
 
@@ -435,7 +511,10 @@ export function useSpeechReader(
 
       setPlaybackEngine("browser");
       setIsBuffering(false);
-      const chunks = splitParagraphForFallback(text, 1500);
+      setTtsError(
+        "Neural voice temporarily unavailable — using offline voice for this paragraph."
+      );
+      const chunks = splitParagraphForFallback(text, FALLBACK_CHUNK_MAX_CHARS);
       if (chunks.length === 0) {
         void playParagraphRef.current?.(targetP + 1);
         return;
@@ -446,8 +525,20 @@ export function useSpeechReader(
         synth.cancel();
       }
 
+      const liveRawVoices = synth.getVoices();
+      const availableVoices =
+        liveRawVoices.length > 0
+          ? classifyAndSortVoices(liveRawVoices)
+          : stateRef.current.browserVoices;
+      if (
+        liveRawVoices.length > 0 &&
+        stateRef.current.browserVoices.length === 0
+      ) {
+        setBrowserVoices(availableVoices);
+      }
+
       const fallbackVoice = pickMatchingBrowserVoice(
-        stateRef.current.browserVoices,
+        availableVoices,
         stateRef.current.activeVoice
       );
 
@@ -491,7 +582,7 @@ export function useSpeechReader(
   );
 
   const playParagraph = useCallback(
-    async (targetP: number) => {
+    async (targetP: number, bypassCache = false) => {
       const list = stateRef.current.paragraphs;
       let p = Math.max(0, targetP);
       while (p < list.length && !list[p]?.trim()) {
@@ -526,10 +617,30 @@ export function useSpeechReader(
       void requestWakeLock();
       pruneOldCacheEntries(p);
 
+      // Pause briefly on decorative scene breaks (e.g. "***", "---") instead of
+      // risking empty TTS audio or browser voice fallback reading punctuation aloud.
+      if (!SPEAKABLE_TEXT_PATTERN.test(text)) {
+        setIsBuffering(false);
+        prefetchParagraph(p + 1);
+        dividerTimeoutRef.current = window.setTimeout(() => {
+          dividerTimeoutRef.current = null;
+          if (token !== sessionTokenRef.current) return;
+          void playParagraphRef.current?.(p + 1);
+        }, 350);
+        return;
+      }
+
       // Start background pre-fetch for N+1 right away if N is already cached,
       // otherwise wait until N resolves so first-paragraph latency stays minimal.
-      const currentKey = makeCacheKey(p, voice.id, speechRate, speechPitch);
-      const isCurrentCached = audioCacheRef.current.has(currentKey);
+      const currentKey = makeCacheKey(
+        cacheEpochRef.current,
+        p,
+        voice.id,
+        speechRate,
+        speechPitch
+      );
+      const isCurrentCached =
+        !bypassCache && audioCacheRef.current.has(currentKey);
       if (isCurrentCached) {
         prefetchParagraph(p + 1);
       }
@@ -539,7 +650,8 @@ export function useSpeechReader(
         text,
         voice.id,
         speechRate,
-        speechPitch
+        speechPitch,
+        { bypassCache }
       );
 
       if (token !== sessionTokenRef.current) {
@@ -589,6 +701,12 @@ export function useSpeechReader(
 
       audio.onerror = () => {
         if (token !== sessionTokenRef.current) return;
+        // If a cached blob URL was evicted/invalidated while idle, re-fetch fresh
+        // Neural audio once before falling back to browser speechSynthesis.
+        if (!bypassCache) {
+          void playParagraphRef.current?.(p, true);
+          return;
+        }
         speakParagraphViaBrowserFallback(p, text, token);
       };
 
@@ -630,14 +748,17 @@ export function useSpeechReader(
     playParagraphRef.current = playParagraph;
   }, [playParagraph]);
 
-  // Clear cached blobs when story changes
+  // Clear cached blobs when the active story is closed or cleared outside syncPositionForStory
   const prevStoryIdRef = useRef<string | null>(storyId);
   useEffect(() => {
-    if (prevStoryIdRef.current !== storyId) {
-      prevStoryIdRef.current = storyId;
+    const prev = prevStoryIdRef.current;
+    prevStoryIdRef.current = storyId;
+    if (storyId === null && prev !== null) {
+      stopAllPlaybackPrimitives();
       clearAudioCache();
+      syncedParagraphsRef.current = [];
     }
-  }, [storyId, clearAudioCache]);
+  }, [storyId, clearAudioCache, stopAllPlaybackPrimitives]);
 
   // Re-acquire wake lock when returning to visible tab while playing
   useEffect(() => {
@@ -735,6 +856,11 @@ export function useSpeechReader(
       stateRef.current.isPlaying = false;
       stateRef.current.paragraphs = paragraphsSource;
 
+      if (paragraphsSource !== syncedParagraphsRef.current) {
+        syncedParagraphsRef.current = paragraphsSource;
+        clearAudioCache();
+      }
+
       if (paragraphsSource.length === 0) {
         setParagraphIndex(0);
         setSentenceIndex(0);
@@ -759,7 +885,7 @@ export function useSpeechReader(
         void releaseWakeLock();
       }
     },
-    [playParagraph, releaseWakeLock, stopAllPlaybackPrimitives]
+    [clearAudioCache, playParagraph, releaseWakeLock, stopAllPlaybackPrimitives]
   );
 
   const nextParagraph = useCallback(() => {
@@ -883,6 +1009,10 @@ export function useSpeechReader(
       const previewSpeechPitch = stateRef.current.pitch;
 
       void (async () => {
+        const previewTimeoutId = window.setTimeout(
+          () => controller.abort(),
+          PREVIEW_FETCH_TIMEOUT_MS
+        );
         try {
           const response = await fetch("/api/tts", {
             method: "POST",
@@ -932,8 +1062,13 @@ export function useSpeechReader(
           // Offline fallback preview via browser speechSynthesis
           if (typeof window !== "undefined" && "speechSynthesis" in window) {
             const targetOption = findNeuralVoice(voiceId);
+            const liveRawVoices = window.speechSynthesis.getVoices();
+            const availableVoices =
+              liveRawVoices.length > 0
+                ? classifyAndSortVoices(liveRawVoices)
+                : stateRef.current.browserVoices;
             const fallback = pickMatchingBrowserVoice(
-              stateRef.current.browserVoices,
+              availableVoices,
               targetOption
             );
             const utter = new SpeechSynthesisUtterance(PREVIEW_SAMPLE_TEXT);
@@ -957,6 +1092,8 @@ export function useSpeechReader(
           } else {
             setPreviewingVoiceURI(null);
           }
+        } finally {
+          window.clearTimeout(previewTimeoutId);
         }
       })();
     },
